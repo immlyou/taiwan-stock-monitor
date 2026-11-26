@@ -140,17 +140,26 @@ class TestShrinkFrame:
 
     def test_float32_only_whitelisted_keys(self):
         df = _frame(10, 3)
-        assert (shrink_frame("close", df, window_years=0, use_float32=True).dtypes == "float32").all()
+        assert (shrink_frame("pe_ratio", df, window_years=0, use_float32=True).dtypes == "float32").all()
+        # 價格資料集永不降精度（漲跌停等門檻比較對 bit 級差異敏感）
+        assert (shrink_frame("close", df, window_years=0, use_float32=True).dtypes == "float64").all()
         # 成交股數可能超過 2^24，不可降精度
         assert (shrink_frame("volume", df, window_years=0, use_float32=True).dtypes == "float64").all()
         assert (shrink_frame("market_value", df, window_years=0, use_float32=True).dtypes == "float64").all()
 
-    def test_float32_preserves_price_precision(self):
+    @pytest.mark.parametrize("key", sorted(dl.FLOAT32_EXCLUDED_PRICE_KEYS))
+    def test_price_keys_never_downcast(self, key):
         prices = pd.DataFrame({"2330": [1085.0, 23.45, 0.01, 4999.5]},
                               index=pd.date_range("2026-01-01", periods=4))
-        out = shrink_frame("close", prices, window_years=0, use_float32=True)
-        np.testing.assert_allclose(out["2330"].astype("float64"), prices["2330"], rtol=1e-6)
-        assert out.memory_usage(index=False).sum() == prices.memory_usage(index=False).sum() / 2
+        assert key not in dl.FLOAT32_SAFE_KEYS
+        assert shrink_frame(key, prices, window_years=0, use_float32=True) is prices
+
+    def test_float32_ratio_precision_and_halves_memory(self):
+        ratios = pd.DataFrame({"2330": [18.25, 23.45, 0.01, 4999.5]},
+                              index=pd.date_range("2026-01-01", periods=4))
+        out = shrink_frame("pe_ratio", ratios, window_years=0, use_float32=True)
+        np.testing.assert_allclose(out["2330"].astype("float64"), ratios["2330"], rtol=1e-6)
+        assert out.memory_usage(index=False).sum() == ratios.memory_usage(index=False).sum() / 2
 
     def test_float32_mixed_columns(self):
         df = pd.DataFrame({"a": [1.5, 2.5], "flag": [1, 0]}, index=pd.date_range("2026-01-01", periods=2))
@@ -161,17 +170,20 @@ class TestShrinkFrame:
 # ── DataLoader 整合：本地 pickle 模式套用瘦身，磁碟檔不受影響 ────────────
 def test_loader_applies_window_and_float32(tmp_path, monkeypatch):
     df = _frame(365 * 4, 4, start="2022-01-01")
-    fname = dl.DATA_FILES["close"]
-    with open(tmp_path / fname, "wb") as f:
-        pickle.dump(df, f)
+    for key in ("pe_ratio", "close"):
+        with open(tmp_path / dl.DATA_FILES[key], "wb") as f:
+            pickle.dump(df, f)
+    fname = dl.DATA_FILES["pe_ratio"]
 
     monkeypatch.setattr(dl, "DATA_WINDOW_YEARS", 1.0)
     monkeypatch.setattr(dl, "DATA_FLOAT32", True)
     loader = DataLoader(data_dir=tmp_path, use_global_cache=False)
     loader._use_finlab_api = False
-    out = loader.get("close")
+    out = loader.get("pe_ratio")
     assert len(out) < len(df) / 3
     assert (out.dtypes == "float32").all()
+    close = loader.get("close")
+    assert len(close) < len(df) / 3 and (close.dtypes == "float64").all()
     # 原始 pickle 未被改寫
     with open(tmp_path / fname, "rb") as f:
         assert len(pickle.load(f)) == len(df)
@@ -221,6 +233,7 @@ def test_skip_heavy_preload_controls_heavy_warmups(monkeypatch, flag, expect_hea
     class FakeScanner:
         def scan(self, _loader):
             gems_done.set()
+            return {"scan_date": "test", "composite_top20": []}
 
     monkeypatch.setenv("SKIP_HEAVY_PRELOAD", flag)
     monkeypatch.setattr("core.data_loader.DataCache", WarmCache)

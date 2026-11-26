@@ -10,25 +10,47 @@ Quick test:
     python mcp_server.py --test
 
 Environment variables:
-    STOCK_API_URL   Backend base URL. Default: Railway production.
-    STOCK_API_KEY   Bearer token if the backend enables STOCK_API_KEY protection.
-    STOCK_TIMEOUT   HTTP timeout in seconds. Default: 60.
+    STOCK_API_URL       Backend base URL. Default: http://127.0.0.1:8000 (local API first).
+                        To use the cloud API set it explicitly, e.g.
+                        STOCK_API_URL=https://web-production-f80b4.up.railway.app
+    STOCK_FALLBACK_URL  Optional second backend. Default: unset (no fallback).
+                        Used ONLY when the primary cannot be connected to at all
+                        (connection refused / DNS failure / connect timeout), i.e. the
+                        request provably never reached the primary. HTTP errors such as
+                        401/403/422/5xx and read timeouts are raised as-is, never retried
+                        elsewhere — so auth/validation errors are not masked and POSTs are
+                        never sent twice. A JSON-object response served by the fallback carries
+                        "_api_base" so the caller can see which backend answered.
+    STOCK_API_KEY       Bearer token if the backend enables STOCK_API_KEY protection.
+                        Sent to both primary and fallback; a warning is logged when it
+                        would travel over plain http to a non-loopback host.
+    STOCK_TIMEOUT       HTTP timeout in seconds. Default: 60.
 """
 from __future__ import annotations
 
 import asyncio
+import logging
 import os
 import sys
 from typing import Any, Optional
+from urllib.parse import urlparse
 
 import httpx
 from mcp.server.fastmcp import FastMCP
 
 # ─── Configuration ──────────────────────────────────────────────────────────
-API_URL = os.getenv("STOCK_API_URL", "http://127.0.0.1:8000").rstrip("/")
-FALLBACK_URL = os.getenv("STOCK_FALLBACK_URL", "http://127.0.0.1:8000").rstrip("/")
+DEFAULT_API_URL = "http://127.0.0.1:8000"
+API_URL = (os.getenv("STOCK_API_URL", "").strip() or DEFAULT_API_URL).rstrip("/")
+FALLBACK_URL = os.getenv("STOCK_FALLBACK_URL", "").strip().rstrip("/")
 API_KEY = os.getenv("STOCK_API_KEY", "").strip()
 TIMEOUT = float(os.getenv("STOCK_TIMEOUT", "60"))
+
+# stdio MCP：stdout 是協定通道，日誌只能寫 stderr
+_log = logging.getLogger("taiwan-stock-mcp")
+
+# 只有「確定沒送達主機」的連線層錯誤才可改送備援；其餘（HTTP 狀態錯誤、讀取逾時、
+# 連線中斷）都可能已被伺服器處理，改送會掩蓋錯誤或造成 POST 重送。
+_FALLBACK_SAFE_ERRORS = (httpx.ConnectError, httpx.ConnectTimeout)
 
 mcp = FastMCP("taiwan-stock-monitor")
 
@@ -38,6 +60,21 @@ def _auth_headers() -> dict[str, str]:
     return {"Authorization": f"Bearer {API_KEY}"} if API_KEY else {}
 
 
+def _is_loopback(url: str) -> bool:
+    host = (urlparse(url).hostname or "").lower()
+    return host in ("localhost", "127.0.0.1", "::1")
+
+
+_warned_plaintext: set[str] = set()
+
+
+def _warn_plaintext_key(base: str) -> None:
+    if API_KEY and urlparse(base).scheme == "http" and not _is_loopback(base) \
+            and base not in _warned_plaintext:
+        _warned_plaintext.add(base)
+        _log.warning("STOCK_API_KEY 將以明文 http 傳送到 %s；建議改用 https 或僅於可信任區網使用", base)
+
+
 def _candidate_urls() -> list[str]:
     urls = [API_URL]
     if FALLBACK_URL and FALLBACK_URL not in urls:
@@ -45,34 +82,37 @@ def _candidate_urls() -> list[str]:
     return urls
 
 
+async def _request(method: str, path: str, **kwargs: Any) -> Any:
+    """依序嘗試主機／備援；只有連線層失敗才換下一個，HTTP 錯誤原樣拋出。"""
+    bases = _candidate_urls()
+    last_err: Optional[Exception] = None
+    async with httpx.AsyncClient(timeout=TIMEOUT) as client:
+        for i, base in enumerate(bases):
+            _warn_plaintext_key(base)
+            try:
+                resp = await client.request(method, f"{base}{path}", headers=_auth_headers(), **kwargs)
+            except _FALLBACK_SAFE_ERRORS as exc:
+                last_err = exc
+                if i + 1 < len(bases):
+                    _log.warning("無法連線 %s（%s），改用備援 %s", base, type(exc).__name__, bases[i + 1])
+                continue
+            resp.raise_for_status()  # 401/403/422/5xx：不改送備援，直接回報
+            data = resp.json()
+            if i > 0 and isinstance(data, dict):
+                data = {**data, "_api_base": base}
+            return data
+    assert last_err is not None
+    raise last_err
+
+
 async def _get(path: str, params: Optional[dict[str, Any]] = None) -> dict:
     if params:
         params = {k: v for k, v in params.items() if v is not None}
-    last_err: Optional[Exception] = None
-    async with httpx.AsyncClient(timeout=TIMEOUT) as client:
-        for base in _candidate_urls():
-            try:
-                resp = await client.get(f"{base}{path}", params=params, headers=_auth_headers())
-                resp.raise_for_status()
-                return resp.json()
-            except Exception as exc:
-                last_err = exc
-    assert last_err is not None
-    raise last_err
+    return await _request("GET", path, params=params)
 
 
 async def _post(path: str, json_body: Optional[dict[str, Any]] = None) -> dict:
-    last_err: Optional[Exception] = None
-    async with httpx.AsyncClient(timeout=TIMEOUT) as client:
-        for base in _candidate_urls():
-            try:
-                resp = await client.post(f"{base}{path}", json=json_body or {}, headers=_auth_headers())
-                resp.raise_for_status()
-                return resp.json()
-            except Exception as exc:
-                last_err = exc
-    assert last_err is not None
-    raise last_err
+    return await _request("POST", path, json=json_body or {})
 
 
 # ═══════════════════════════════════════════════════════════════════════════

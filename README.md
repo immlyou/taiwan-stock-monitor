@@ -88,7 +88,7 @@ ALERT_NOTIFY_COOLDOWN_SEC=3600  # 同一警報通知冷卻秒數，避免重複�
 DATA_CACHE_MAX_MB=3072        # DataCache LRU 上限（MB）；0 = 不限
 DATA_CACHE_MAX_ENTRIES=256
 DATA_WINDOW_YEARS=0           # 只載最近 N 年；API 建議 3
-DATA_FLOAT32=0                # 1 = 價格/比率類資料集改 float32
+DATA_FLOAT32=0                # 1 = 比率類資料集改 float32（價格永遠 float64）
 SKIP_HEAVY_PRELOAD=0          # 1 = 啟動跳過 XGBoost/評分/晨報/雷達重型預熱
 ```
 

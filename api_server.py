@@ -147,10 +147,11 @@ async def _lifespan(app: FastAPI):
 
         def _warm_hidden_gems() -> None:
             # 預熱遺珠掃描器（~2s），讓 /scanner/hidden-gems 首次請求即命中快取
+            # 必須走端點本身寫入 cached_response，只呼叫 scanner.scan() 暖不到端點快取。
             try:
-                from core.hidden_gems import HiddenGemsScanner
-                HiddenGemsScanner().scan(loader)
-                _log.info("遺珠掃描器預熱完成")
+                from api.routers.scanner import warm_hidden_gems
+                warm_hidden_gems()
+                _log.info("遺珠掃描器預熱完成（端點快取已寫入）")
             except Exception as e:
                 _log.warning("遺珠掃描器預熱失敗: %s", e)
 

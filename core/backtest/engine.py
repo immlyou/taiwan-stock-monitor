@@ -112,11 +112,12 @@ class BacktestEngine:
         if stock_id not in prev_close.index or pd.isna(prev_close[stock_id]):
             return True, True, current_price
 
-        prev_price = prev_close[stock_id]
+        # 一律以 Python float（float64）計算，避免呼叫端傳入 numpy float32 時以單精度運算
+        prev_price = float(prev_close[stock_id])
         if prev_price <= 0:
             return True, True, current_price
 
-        change_pct = (current_price - prev_price) / prev_price
+        change_pct = (float(current_price) - prev_price) / prev_price
 
         # 漲停：股價漲幅 >= 10%，無法買入（買不到）
         if change_pct >= self.up_limit:

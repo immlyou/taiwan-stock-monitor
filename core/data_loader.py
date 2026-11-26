@@ -214,10 +214,13 @@ DATA_FLOAT32: bool = _env_flag("DATA_FLOAT32", False)
 # 不套用時間窗的資料集（非時間序列，或體積極小且回測需要完整區間）
 WINDOW_EXEMPT_KEYS = frozenset({'categories', 'benchmark'})
 
-# float32 安全白名單：數值有效位數 <= 7 位、且不是可能超過 2^24 的大整數。
-# 刻意排除：成交股數、市值、營收金額、法人買賣超股數、持股股數、融資券餘額、大盤指數。
+# 價格欄位一律維持 float64：漲跌停（回測 change_pct >= 10%）、停損停利、突破等門檻比較
+# 對價格的 bit 級差異敏感，float32 雜訊可能在邊界翻轉判斷結果，因此永不降精度。
+FLOAT32_EXCLUDED_PRICE_KEYS = frozenset({'close', 'open', 'high', 'low', 'adj_close'})
+
+# float32 安全白名單：數值有效位數 <= 7 位、且不是可能超過 2^24 的大整數，且不參與價格門檻比較。
+# 刻意排除：價格（見上）、成交股數、市值、營收金額、法人買賣超股數、持股股數、融資券餘額、大盤指數。
 FLOAT32_SAFE_KEYS = frozenset({
-    'close', 'open', 'high', 'low', 'adj_close',
     'pe_ratio', 'pb_ratio', 'dividend_yield',
     'revenue_yoy', 'revenue_mom',
     'foreign_holding',
@@ -250,7 +253,7 @@ def shrink_frame(data_key: str, df: pd.DataFrame,
     """依設定裁切時間窗並降精度；不符合條件時原樣回傳（不複製）。
 
     - 時間窗：只對 DatetimeIndex 生效，以該資料集最新日期往回 window_years 年。
-    - float32：只對 FLOAT32_SAFE_KEYS 內的 float64 欄位生效。
+    - float32：只對 FLOAT32_SAFE_KEYS 內的 float64 欄位生效；價格資料集永遠維持 float64。
     """
     if not isinstance(df, pd.DataFrame) or df.empty:
         return df
@@ -263,7 +266,7 @@ def shrink_frame(data_key: str, df: pd.DataFrame,
         if df.index.min() < cutoff:
             df = df.loc[df.index >= cutoff]
 
-    if f32 and data_key in FLOAT32_SAFE_KEYS:
+    if f32 and data_key in FLOAT32_SAFE_KEYS and data_key not in FLOAT32_EXCLUDED_PRICE_KEYS:
         f64_cols = df.columns[(df.dtypes == 'float64').to_numpy()]
         if len(f64_cols) == len(df.columns):
             df = df.astype('float32')
@@ -298,6 +301,8 @@ class DataCache:
                     inst.default_ttl = DATA_CACHE_TTL
                     inst._evictions = 0
                     inst._expirations = 0
+                    inst._pending_removed = []     # 本次操作被移除的 key（釋放鎖後通知 listener）
+                    inst._removal_listeners = []   # callable(list[str])
                     cls._instance = inst
         return cls._instance
 
@@ -305,6 +310,7 @@ class DataCache:
     def _remove(self, key: str) -> None:
         if key in self._cache:
             del self._cache[key]
+            self._pending_removed.append(key)
         self._load_times.pop(key, None)
         self._total_bytes -= self._sizes.pop(key, 0)
         if self._total_bytes < 0:
@@ -345,7 +351,37 @@ class DataCache:
             self._remove(victim)
             self._evictions += 1
 
+    def _take_pending(self) -> List[str]:
+        removed, self._pending_removed = self._pending_removed, []
+        return removed
+
+    def _notify_removed(self, keys: List[str]) -> None:
+        """在「未持有 _rw_lock」時呼叫 listener，避免 listener 反向操作快取時死鎖。"""
+        if not keys:
+            return
+        for cb in list(self._removal_listeners):
+            try:
+                cb(list(keys))
+            except Exception as e:  # noqa: BLE001 — listener 失敗不可影響快取
+                import logging
+                logging.getLogger(__name__).warning("DataCache removal listener 失敗: %s", e)
+
     # ── 公開介面 ───────────────────────────────────────────
+    def add_removal_listener(self, callback) -> None:
+        """註冊「條目被移除」回呼（LRU 淘汰、過期刪除、被新物件取代、clear/clear_key）。
+
+        回呼參數為被移除的 key 清單，於釋放快取鎖後同步呼叫。同一 callback 只註冊一次。
+        用途：讓外層快取（例如 Streamlit st.cache_resource）不再持有 DataCache 已放掉的舊表。
+        """
+        with self._rw_lock:
+            if callback not in self._removal_listeners:
+                self._removal_listeners.append(callback)
+
+    def remove_removal_listener(self, callback) -> None:
+        with self._rw_lock:
+            if callback in self._removal_listeners:
+                self._removal_listeners.remove(callback)
+
     def configure(self, max_bytes: Optional[int] = None, max_entries: Optional[int] = None,
                   default_ttl: Optional[int] = None) -> None:
         """調整上限（測試或執行期調參用），立即套用淘汰。"""
@@ -357,6 +393,8 @@ class DataCache:
             if default_ttl is not None:
                 self.default_ttl = int(default_ttl)
             self._evict_if_needed()
+            removed = self._take_pending()
+        self._notify_removed(removed)
 
     def get(self, key: str) -> Optional[pd.DataFrame]:
         """取得快取數據（命中即更新 LRU 順序；超過全域 TTL 的條目會被刪除並回 None）"""
@@ -367,9 +405,13 @@ class DataCache:
             if self.default_ttl > 0 and self._is_expired(key, 0, _time.time()):
                 self._remove(key)
                 self._expirations += 1
-                return None
-            self._cache.move_to_end(key)
-            return self._cache[key]
+                result = None
+            else:
+                self._cache.move_to_end(key)
+                result = self._cache[key]
+            removed = self._take_pending()
+        self._notify_removed(removed)
+        return result
 
     def set(self, key: str, value: pd.DataFrame):
         """設定快取數據，必要時依 LRU 淘汰舊條目"""
@@ -383,12 +425,17 @@ class DataCache:
                     self._remove(k)
                     self._expirations += 1
             if key in self._cache:
+                same_object = self._cache[key] is value
                 self._remove(key)
+                if same_object:  # 同一物件重設不算「舊表被取代」，不需通知
+                    self._pending_removed.remove(key)
             self._cache[key] = value
             self._load_times[key] = time.time()
             self._sizes[key] = size
             self._total_bytes += size
             self._evict_if_needed(protect=key)
+            removed = self._take_pending()
+        self._notify_removed(removed)
 
     def has(self, key: str, max_age: int = 3600) -> bool:
         """檢查是否有快取且未過期；已過期的條目會被真正刪除。
@@ -405,11 +452,14 @@ class DataCache:
         with self._rw_lock:
             if key not in self._cache:
                 return False
+            alive = True
             if self._is_expired(key, max_age, _time.time()):
                 self._remove(key)
                 self._expirations += 1
-                return False
-            return True
+                alive = False
+            removed = self._take_pending()
+        self._notify_removed(removed)
+        return alive
 
     def purge_expired(self, max_age: int = 0) -> int:
         """主動刪除所有過期條目（max_age 或全域 TTL），回傳刪除數量。"""
@@ -420,20 +470,26 @@ class DataCache:
             for k in expired:
                 self._remove(k)
             self._expirations += len(expired)
-            return len(expired)
+            removed = self._take_pending()
+        self._notify_removed(removed)
+        return len(expired)
 
     def clear(self):
         """清除所有快取"""
         with self._rw_lock:
+            removed = self._take_pending() + list(self._cache.keys())
             self._cache.clear()
             self._load_times.clear()
             self._sizes.clear()
             self._total_bytes = 0
+        self._notify_removed(removed)
 
     def clear_key(self, key: str):
         """清除特定快取"""
         with self._rw_lock:
             self._remove(key)
+            removed = self._take_pending()
+        self._notify_removed(removed)
 
     def get_stats(self) -> Dict:
         """取得快取統計資訊"""
@@ -450,6 +506,40 @@ class DataCache:
                 'evictions': self._evictions,
                 'expirations': self._expirations,
             }
+
+
+# ── Streamlit cache_resource 與 DataCache 同步 ─────────────────
+# Streamlit 端以 st.cache_resource 共用 DataCache 內的同一份 DataFrame。若 DataCache 因
+# LRU 淘汰／過期／重載而放掉某張表，cache_resource 仍持有舊物件 → 舊表無法回收，下次重載
+# 又多一份（雙份）。策略：DataCache 有條目被移除時，清空 st.cache_resource，讓 Streamlit
+# 不持有超出 DataCache 的引用；下次頁面執行時再從 DataCache 重建（同一物件、不複製）。
+# 本專案的 st.cache_resource 只用於快取 loader 大表／loader 物件，整批清除不影響其他資源。
+# 淘汰屬少見事件（預設上限大於全部資料集）；只有在 Streamlit runtime 存在時才動作，
+# API 程序即使裝了 streamlit 也不受影響。
+_STREAMLIT_SYNC_STATS = {'clears': 0}
+
+
+def _streamlit_cache_sync(removed_keys: List[str]) -> None:
+    if not HAS_STREAMLIT:
+        return
+    try:
+        from streamlit import runtime as _st_runtime
+        if not _st_runtime.exists():
+            return
+    except Exception:  # noqa: BLE001
+        return
+    st.cache_resource.clear()
+    _STREAMLIT_SYNC_STATS['clears'] += 1
+    import logging
+    logging.getLogger(__name__).info(
+        "DataCache 移除 %s → 已清除 st.cache_resource，避免 Streamlit 持有舊表", removed_keys[:5],
+    )
+
+
+def install_streamlit_cache_sync(cache: Optional['DataCache'] = None) -> None:
+    """把 Streamlit 同步回呼掛到（目前的）DataCache 單例；可重複呼叫（冪等）。"""
+    if HAS_STREAMLIT:
+        (cache or DataCache()).add_removal_listener(_streamlit_cache_sync)
 
 
 # 策略所需數據的映射
@@ -934,6 +1024,7 @@ def _cache_decorator(func):
     回傳的 DataFrame 為共用物件，呼叫端不可原地修改。
     """
     if HAS_STREAMLIT:
+        install_streamlit_cache_sync()
         return st.cache_resource(ttl=3600, max_entries=64)(func)
     return func
 
@@ -1100,6 +1191,8 @@ def get_loader() -> DataLoader:
     global _loader_instance
     if _loader_instance is None:
         _loader_instance = DataLoader()
+    # Streamlit 頁面都經由 get_loader() 取資料，確保同步回呼已掛上（冪等）
+    install_streamlit_cache_sync()
     return _loader_instance
 
 
