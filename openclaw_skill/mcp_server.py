@@ -25,7 +25,8 @@ import httpx
 from mcp.server.fastmcp import FastMCP
 
 # ─── Configuration ──────────────────────────────────────────────────────────
-API_URL = os.getenv("STOCK_API_URL", "https://taiwan-stock-api-production.up.railway.app").rstrip("/")
+API_URL = os.getenv("STOCK_API_URL", "http://127.0.0.1:8000").rstrip("/")
+FALLBACK_URL = os.getenv("STOCK_FALLBACK_URL", "http://127.0.0.1:8000").rstrip("/")
 API_KEY = os.getenv("STOCK_API_KEY", "").strip()
 TIMEOUT = float(os.getenv("STOCK_TIMEOUT", "60"))
 
@@ -37,20 +38,41 @@ def _auth_headers() -> dict[str, str]:
     return {"Authorization": f"Bearer {API_KEY}"} if API_KEY else {}
 
 
+def _candidate_urls() -> list[str]:
+    urls = [API_URL]
+    if FALLBACK_URL and FALLBACK_URL not in urls:
+        urls.append(FALLBACK_URL)
+    return urls
+
+
 async def _get(path: str, params: Optional[dict[str, Any]] = None) -> dict:
     if params:
         params = {k: v for k, v in params.items() if v is not None}
+    last_err: Optional[Exception] = None
     async with httpx.AsyncClient(timeout=TIMEOUT) as client:
-        resp = await client.get(f"{API_URL}{path}", params=params, headers=_auth_headers())
-        resp.raise_for_status()
-        return resp.json()
+        for base in _candidate_urls():
+            try:
+                resp = await client.get(f"{base}{path}", params=params, headers=_auth_headers())
+                resp.raise_for_status()
+                return resp.json()
+            except Exception as exc:
+                last_err = exc
+    assert last_err is not None
+    raise last_err
 
 
 async def _post(path: str, json_body: Optional[dict[str, Any]] = None) -> dict:
+    last_err: Optional[Exception] = None
     async with httpx.AsyncClient(timeout=TIMEOUT) as client:
-        resp = await client.post(f"{API_URL}{path}", json=json_body or {}, headers=_auth_headers())
-        resp.raise_for_status()
-        return resp.json()
+        for base in _candidate_urls():
+            try:
+                resp = await client.post(f"{base}{path}", json=json_body or {}, headers=_auth_headers())
+                resp.raise_for_status()
+                return resp.json()
+            except Exception as exc:
+                last_err = exc
+    assert last_err is not None
+    raise last_err
 
 
 # ═══════════════════════════════════════════════════════════════════════════
@@ -285,6 +307,17 @@ async def run_screener(
 async def ai_pick_stocks() -> dict:
     """Get composite AI-recommended stock picks (combines multiple signals)."""
     return await _get("/strategy/ai-pick")
+
+
+@mcp.tool()
+async def hidden_gems_scan() -> dict:
+    """
+    Scan the entire Taiwan stock market for "Hidden Gems" (遺珠之憾股票清單).
+    Evaluates 6 dimensions: undervalued value, revenue breakout, institutional buying,
+    technical reversal, small-cap growth, and chip concentration.
+    Returns scan_date, total_scanned, categories, and composite_top20.
+    """
+    return await _get("/scanner/hidden-gems")
 
 
 @mcp.tool()
