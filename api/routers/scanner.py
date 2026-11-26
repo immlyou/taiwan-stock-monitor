@@ -8,6 +8,7 @@ from fastapi import APIRouter, Depends
 
 from api.deps import verify_api_key
 from api.helpers import cached_response
+from api.response import sanitize_for_json
 from api.state import loader
 
 logger = logging.getLogger(__name__)
@@ -29,7 +30,9 @@ async def scanner_hidden_gems():
 
     def _scan():
         scanner = HiddenGemsScanner()
-        return scanner.scan(loader)
+        # DATA_FLOAT32=1 時結果含 np.float32；FastAPI 的 jsonable_encoder 會在
+        # SafeJSONResponse.render 之前就對它拋錯，故於此先轉成原生型別（也讓快取存純 Python 物件）。
+        return sanitize_for_json(scanner.scan(loader))
 
     return await loop.run_in_executor(None, _scan)
 

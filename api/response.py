@@ -36,6 +36,8 @@ def _sanitize(obj: Any) -> Any:
         return _np_float(obj)
     if isinstance(obj, np.integer):
         return int(obj)
+    if isinstance(obj, np.bool_):
+        return bool(obj)
     if isinstance(obj, np.ndarray):
         if obj.dtype in (np.float32, np.float16):
             # 逐元素保留 numpy scalar，讓 _np_float 以最短十進位表示轉換（避免 float32 雜訊）
@@ -44,10 +46,26 @@ def _sanitize(obj: Any) -> Any:
     if isinstance(obj, float):
         return None if (math.isnan(obj) or math.isinf(obj)) else obj
     if isinstance(obj, dict):
-        return {k: _sanitize(v) for k, v in obj.items()}
+        return {
+            (k.item() if isinstance(k, np.generic) else k): _sanitize(v)
+            for k, v in obj.items()
+        }
     if isinstance(obj, (list, tuple)):
         return [_sanitize(v) for v in obj]
     return obj
+
+
+def sanitize_for_json(obj: Any) -> Any:
+    """公開版 ``_sanitize``：端點回傳前先轉成 JSON-safe 原生型別。
+
+    FastAPI 在端點回傳「非 Response 物件」時，會先呼叫 ``jsonable_encoder``
+    才交給 ``SafeJSONResponse.render``。``jsonable_encoder`` 不認得
+    ``np.float32``/``np.int64``/``np.bool_``（它們不是 float/int 子類別），會依序
+    嘗試 ``dict(obj)``、``vars(obj)`` 後拋 ValueError → 500。因此可能含這類
+    numpy scalar 的端點（例如 DATA_FLOAT32=1 下的 /scanner/hidden-gems）必須在
+    回傳前先呼叫此函式；render 階段的清洗來不及攔截。
+    """
+    return _sanitize(obj)
 
 
 class SafeJSONResponse(JSONResponse):
