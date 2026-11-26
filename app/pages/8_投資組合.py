@@ -35,7 +35,7 @@ render_page_header('投資組合', icon='💼')
 from app.components.portfolio_utils import load_portfolios, save_portfolios
 
 # 載入數據
-@st.cache_data(ttl=CACHE_TTL['daily'], show_spinner='載入數據中...')
+@st.cache_resource(ttl=CACHE_TTL['daily'], show_spinner='載入數據中...', max_entries=1)
 def load_data():
     loader = get_loader()
     return {

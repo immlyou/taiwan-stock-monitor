@@ -46,7 +46,7 @@ render_global_ticker_bar()
 st.markdown(create_page_title('盤後總覽', subtitle='每日收盤後籌碼報告', icon='📊'), unsafe_allow_html=True)
 
 
-@st.cache_data(ttl=CACHE_TTL['intraday'])
+@st.cache_resource(ttl=CACHE_TTL['intraday'], max_entries=1)
 def load_after_hours_data():
     """載入盤後資料"""
     loader = get_loader()
@@ -235,6 +235,7 @@ col1, col2 = st.columns([3, 1])
 with col2:
     if st.button('🔄 重新整理', use_container_width=True):
         st.cache_data.clear()
+        st.cache_resource.clear()
         st.rerun()
 
 # 載入資料
@@ -439,7 +440,7 @@ def _filter_stock_type(index, mode):
     return filtered
 
 
-@st.cache_data(ttl=3600)
+@st.cache_data(ttl=3600, max_entries=4)
 def compute_ai_stock_picks(filter_mode='僅個股'):
     """計算三大策略選股結果"""
     from core.indicators import rsi as calc_rsi, sma as calc_sma

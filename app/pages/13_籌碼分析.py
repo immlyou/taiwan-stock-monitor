@@ -26,7 +26,7 @@ st.set_page_config(page_title='籌碼分析', page_icon='💰', layout='wide')
 render_sidebar_mini(current_page='margin')
 
 # 載入數據
-@st.cache_data(ttl=CACHE_TTL['daily'])
+@st.cache_resource(ttl=CACHE_TTL['daily'], max_entries=1)
 def load_data():
     loader = get_loader()
     return {

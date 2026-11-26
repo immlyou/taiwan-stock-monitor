@@ -144,6 +144,7 @@ def render_page_header(title: str, icon: str = "", show_refresh: bool = True, sh
         with cols[2]:
             if st.button("🔄", help="重新整理", key=f"refresh_{title}"):
                 st.cache_data.clear()
+                st.cache_resource.clear()
                 st.rerun()
 
     st.markdown("<div style='margin-bottom:1rem;'></div>", unsafe_allow_html=True)

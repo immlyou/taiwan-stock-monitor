@@ -35,7 +35,7 @@ render_global_ticker_bar()
 st.markdown(create_page_title("產業分析", subtitle="各產業強弱勢與輪動分析", icon="🏭"), unsafe_allow_html=True)
 
 # 載入數據
-@st.cache_data(ttl=CACHE_TTL['daily'], show_spinner='載入數據中...')
+@st.cache_resource(ttl=CACHE_TTL['daily'], show_spinner='載入數據中...', max_entries=1)
 def load_data():
     loader = get_loader()
     return {
@@ -60,7 +60,7 @@ benchmark = data['benchmark']
 active_stocks = get_active_stocks()
 
 # 計算各產業報酬
-@st.cache_data(ttl=CACHE_TTL['daily'])
+@st.cache_data(ttl=CACHE_TTL['daily'], max_entries=8)
 def calculate_industry_returns(_close, _stock_info, _active_stocks, period_days):
     """計算各產業報酬"""
     close_period = _close.tail(period_days)

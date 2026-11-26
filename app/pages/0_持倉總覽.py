@@ -59,7 +59,7 @@ render_global_ticker_bar()
 
 
 # 資料載入函數
-@st.cache_data(ttl=CACHE_TTL['intraday'])
+@st.cache_resource(ttl=CACHE_TTL['intraday'], max_entries=1)
 def load_dashboard_data():
     loader = get_loader()
     return {

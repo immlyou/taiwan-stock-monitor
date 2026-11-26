@@ -30,7 +30,7 @@ render_global_ticker_bar()
 st.markdown(create_page_title('風險分析', subtitle='VaR、CVaR 及投資組合風險評估', icon='🛡️'), unsafe_allow_html=True)
 
 # 載入數據
-@st.cache_data(ttl=CACHE_TTL['daily'])
+@st.cache_resource(ttl=CACHE_TTL['daily'], max_entries=1)
 def load_data():
     loader = get_loader()
     return {

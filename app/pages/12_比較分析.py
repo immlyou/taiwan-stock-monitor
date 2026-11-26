@@ -36,7 +36,7 @@ render_global_ticker_bar()
 st.markdown(create_page_title('比較分析', subtitle='多策略與多股票比較', icon='📊'), unsafe_allow_html=True)
 
 # 載入數據
-@st.cache_data(ttl=CACHE_TTL['daily'], show_spinner='載入數據中...')
+@st.cache_resource(ttl=CACHE_TTL['daily'], show_spinner='載入數據中...', max_entries=1)
 def load_data():
     loader = get_loader()
     return {

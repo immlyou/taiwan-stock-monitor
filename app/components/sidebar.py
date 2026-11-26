@@ -708,6 +708,7 @@ def render_sidebar(current_page: str = None):
         with col1:
             if st.button('🔄 更新', use_container_width=True, help='重新載入數據'):
                 st.cache_data.clear()
+                st.cache_resource.clear()
                 st.rerun()
         with col2:
             if st.button('📋 清除', use_container_width=True, help='清除快取'):
@@ -846,6 +847,7 @@ def render_sidebar_mini(current_page: str = None):
         with col1:
             if st.button('🔄 更新', use_container_width=True, key='mini_refresh'):
                 st.cache_data.clear()
+                st.cache_resource.clear()
                 get_loader().clear_cache()
                 # 重置快取預熱狀態
                 warmer = get_cache_warmer()

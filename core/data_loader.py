@@ -7,6 +7,7 @@
 """
 import os
 import pickle
+from collections import OrderedDict
 from pathlib import Path
 from typing import Dict, Optional, List
 import pandas as pd
@@ -175,11 +176,109 @@ def init_finlab():
         return False
 
 
+def _env_float(name: str, default: float) -> float:
+    raw = os.getenv(name, "").strip()
+    if not raw:
+        return default
+    try:
+        return float(raw)
+    except ValueError:
+        return default
+
+
+def _env_flag(name: str, default: bool = False) -> bool:
+    raw = os.getenv(name, "").strip().lower()
+    if not raw:
+        return default
+    return raw in ("1", "true", "yes", "on")
+
+
+# ── DataCache 上限（記憶體保護）───────────────────────────────
+# DATA_CACHE_MAX_MB      : 快取總量上限（MB，以 DataFrame 實際陣列 bytes 估算）；0 = 不限
+# DATA_CACHE_MAX_ENTRIES : 條目數上限；0 = 不限
+# DATA_CACHE_TTL         : 條目絕對存活秒數（get/has 時過期即刪除）；0 = 不強制過期
+# 超過上限時依 LRU（最久未使用）淘汰。預設值涵蓋完整 float64 全市場資料集（約 1.9 GB），
+# 搭配 DATA_WINDOW_YEARS / DATA_FLOAT32 縮小資料後可再調低。
+DATA_CACHE_MAX_MB: float = _env_float("DATA_CACHE_MAX_MB", 3072)
+DATA_CACHE_MAX_ENTRIES: int = int(_env_float("DATA_CACHE_MAX_ENTRIES", 256))
+DATA_CACHE_TTL: int = int(_env_float("DATA_CACHE_TTL", 0))
+
+# ── 載入時瘦身 ────────────────────────────────────────────────
+# DATA_WINDOW_YEARS : 只保留最近 N 年（以該資料集最新日期往回算）；0 = 全部歷史（預設）。
+#                     API 預設功能需求：XGBoost 推論 ~332 交易日、XGBoost 回測預設 ~570
+#                     交易日（約 2.4 年），雷達回測 180 日 → 建議 >= 3。自訂長區間回測需全歷史。
+# DATA_FLOAT32      : 1 = 將白名單資料集 float64 → float32（記憶體減半）；預設關閉。
+DATA_WINDOW_YEARS: float = _env_float("DATA_WINDOW_YEARS", 0)
+DATA_FLOAT32: bool = _env_flag("DATA_FLOAT32", False)
+
+# 不套用時間窗的資料集（非時間序列，或體積極小且回測需要完整區間）
+WINDOW_EXEMPT_KEYS = frozenset({'categories', 'benchmark'})
+
+# float32 安全白名單：數值有效位數 <= 7 位、且不是可能超過 2^24 的大整數。
+# 刻意排除：成交股數、市值、營收金額、法人買賣超股數、持股股數、融資券餘額、大盤指數。
+FLOAT32_SAFE_KEYS = frozenset({
+    'close', 'open', 'high', 'low', 'adj_close',
+    'pe_ratio', 'pb_ratio', 'dividend_yield',
+    'revenue_yoy', 'revenue_mom',
+    'foreign_holding',
+    'inventory_over_1000_ratio', 'inventory_over_100_ratio',
+    'inventory_over_400_ratio', 'inventory_under_10_ratio',
+})
+
+
+def _estimate_nbytes(value) -> int:
+    """估算快取值佔用的 bytes（DataFrame/Series 以陣列 bytes 計，不做 deep 掃描以免拖慢）。"""
+    import sys
+    try:
+        if isinstance(value, pd.DataFrame):
+            return int(value.memory_usage(index=True, deep=False).sum())
+        if isinstance(value, pd.Series):
+            return int(value.memory_usage(index=True, deep=False))
+        nbytes = getattr(value, 'nbytes', None)
+        if isinstance(nbytes, (int,)):
+            return int(nbytes)
+        if isinstance(value, (list, tuple, set, frozenset, dict)):
+            return sys.getsizeof(value) + 64 * len(value)
+        return sys.getsizeof(value)
+    except Exception:  # noqa: BLE001 — 估算失敗不可阻斷快取
+        return 0
+
+
+def shrink_frame(data_key: str, df: pd.DataFrame,
+                 window_years: Optional[float] = None,
+                 use_float32: Optional[bool] = None) -> pd.DataFrame:
+    """依設定裁切時間窗並降精度；不符合條件時原樣回傳（不複製）。
+
+    - 時間窗：只對 DatetimeIndex 生效，以該資料集最新日期往回 window_years 年。
+    - float32：只對 FLOAT32_SAFE_KEYS 內的 float64 欄位生效。
+    """
+    if not isinstance(df, pd.DataFrame) or df.empty:
+        return df
+    years = DATA_WINDOW_YEARS if window_years is None else window_years
+    f32 = DATA_FLOAT32 if use_float32 is None else use_float32
+
+    if years and years > 0 and data_key not in WINDOW_EXEMPT_KEYS \
+            and isinstance(df.index, pd.DatetimeIndex):
+        cutoff = df.index.max() - pd.Timedelta(days=int(round(years * 365.25)))
+        if df.index.min() < cutoff:
+            df = df.loc[df.index >= cutoff]
+
+    if f32 and data_key in FLOAT32_SAFE_KEYS:
+        f64_cols = df.columns[(df.dtypes == 'float64').to_numpy()]
+        if len(f64_cols) == len(df.columns):
+            df = df.astype('float32')
+        elif len(f64_cols) > 0:
+            df = df.astype({c: 'float32' for c in f64_cols})
+    return df
+
+
 class DataCache:
     """
-    全域數據快取 - 單例模式
+    全域數據快取 - 單例模式（LRU + 容量上限）
 
-    確保整個應用程式共享同一份快取，避免重複載入
+    確保整個應用程式共享同一份快取，避免重複載入。
+    - 依 bytes（DATA_CACHE_MAX_MB）與條目數（DATA_CACHE_MAX_ENTRIES）設上限，超過時 LRU 淘汰。
+    - 過期條目（has() 的 max_age 或全域 DATA_CACHE_TTL）在被查詢時真正刪除，釋放引用。
     """
     _instance = None
     _lock = Lock()
@@ -188,54 +287,153 @@ class DataCache:
         if cls._instance is None:
             with cls._lock:
                 if cls._instance is None:
-                    cls._instance = super().__new__(cls)
-                    cls._instance._cache = {}
-                    cls._instance._load_times = {}  # 記錄載入時間
-                    cls._instance._rw_lock = RLock()  # 讀寫操作專用鎖（可重入）
+                    inst = super().__new__(cls)
+                    inst._cache = OrderedDict()   # key -> value，尾端 = 最近使用
+                    inst._load_times = {}          # 記錄載入時間
+                    inst._sizes = {}               # key -> 估算 bytes
+                    inst._total_bytes = 0
+                    inst._rw_lock = RLock()        # 讀寫操作專用鎖（可重入）
+                    inst.max_bytes = int(DATA_CACHE_MAX_MB * 1024 * 1024)
+                    inst.max_entries = DATA_CACHE_MAX_ENTRIES
+                    inst.default_ttl = DATA_CACHE_TTL
+                    inst._evictions = 0
+                    inst._expirations = 0
+                    cls._instance = inst
         return cls._instance
 
-    def get(self, key: str) -> Optional[pd.DataFrame]:
-        """取得快取數據"""
+    # ── 內部工具（呼叫端需持有 _rw_lock）──────────────────────
+    def _remove(self, key: str) -> None:
+        if key in self._cache:
+            del self._cache[key]
+        self._load_times.pop(key, None)
+        self._total_bytes -= self._sizes.pop(key, 0)
+        if self._total_bytes < 0:
+            self._total_bytes = 0
+
+    def _is_expired(self, key: str, max_age: int, now: float) -> bool:
+        load_time = self._load_times.get(key, 0)
+        if max_age > 0 and (now - load_time) >= max_age:
+            return True
+        if self.default_ttl > 0 and (now - load_time) >= self.default_ttl:
+            return True
+        return False
+
+    def _evict_if_needed(self, protect: Optional[str] = None) -> None:
+        import logging
+        while self._cache:
+            over_entries = self.max_entries > 0 and len(self._cache) > self.max_entries
+            over_bytes = self.max_bytes > 0 and self._total_bytes > self.max_bytes
+            if not (over_entries or over_bytes):
+                return
+            victim = next(iter(self._cache))
+            if victim == protect:
+                if len(self._cache) == 1:
+                    # 單一條目就超過上限：保留它（否則等於不快取），只記錄警告。
+                    logging.getLogger(__name__).warning(
+                        "DataCache: 單一條目 %s (%.1f MB) 超過上限 %.1f MB",
+                        victim, self._sizes.get(victim, 0) / 1048576, self.max_bytes / 1048576,
+                    )
+                    return
+                # 跳過受保護者，淘汰下一個最舊的
+                victim = next(k for k in self._cache if k != protect)
+            # 淘汰應屬少見（預設上限大於全部資料集）；頻繁出現代表上限過低、會反覆重載
+            logging.getLogger(__name__).warning(
+                "DataCache LRU 淘汰 %s (%.1f MB)；目前 %.1f / %.1f MB、%d 條目",
+                victim, self._sizes.get(victim, 0) / 1048576,
+                self._total_bytes / 1048576, self.max_bytes / 1048576, len(self._cache),
+            )
+            self._remove(victim)
+            self._evictions += 1
+
+    # ── 公開介面 ───────────────────────────────────────────
+    def configure(self, max_bytes: Optional[int] = None, max_entries: Optional[int] = None,
+                  default_ttl: Optional[int] = None) -> None:
+        """調整上限（測試或執行期調參用），立即套用淘汰。"""
         with self._rw_lock:
-            return self._cache.get(key)
+            if max_bytes is not None:
+                self.max_bytes = int(max_bytes)
+            if max_entries is not None:
+                self.max_entries = int(max_entries)
+            if default_ttl is not None:
+                self.default_ttl = int(default_ttl)
+            self._evict_if_needed()
+
+    def get(self, key: str) -> Optional[pd.DataFrame]:
+        """取得快取數據（命中即更新 LRU 順序；超過全域 TTL 的條目會被刪除並回 None）"""
+        import time as _time
+        with self._rw_lock:
+            if key not in self._cache:
+                return None
+            if self.default_ttl > 0 and self._is_expired(key, 0, _time.time()):
+                self._remove(key)
+                self._expirations += 1
+                return None
+            self._cache.move_to_end(key)
+            return self._cache[key]
 
     def set(self, key: str, value: pd.DataFrame):
-        """設定快取數據"""
+        """設定快取數據，必要時依 LRU 淘汰舊條目"""
         import time
+        size = _estimate_nbytes(value)
         with self._rw_lock:
+            if self.default_ttl > 0:
+                # 有全域 TTL 時順手清掉過期條目，避免「不再被查詢」的過期資料常駐
+                now = time.time()
+                for k in [k for k in self._cache if self._is_expired(k, 0, now)]:
+                    self._remove(k)
+                    self._expirations += 1
+            if key in self._cache:
+                self._remove(key)
             self._cache[key] = value
             self._load_times[key] = time.time()
+            self._sizes[key] = size
+            self._total_bytes += size
+            self._evict_if_needed(protect=key)
 
     def has(self, key: str, max_age: int = 3600) -> bool:
-        """檢查是否有快取且未過期
+        """檢查是否有快取且未過期；已過期的條目會被真正刪除。
 
         Parameters
         ----------
         key : str
             快取鍵名
         max_age : int
-            最大存活秒數，預設 3600（1 小時）。設為 0 表示不檢查過期。
+            最大存活秒數，預設 3600（1 小時）。設為 0 表示不檢查過期
+            （但仍受全域 DATA_CACHE_TTL 約束）。
         """
         import time as _time
         with self._rw_lock:
             if key not in self._cache:
                 return False
-            if max_age <= 0:
-                return True
-            load_time = self._load_times.get(key, 0)
-            return (_time.time() - load_time) < max_age
+            if self._is_expired(key, max_age, _time.time()):
+                self._remove(key)
+                self._expirations += 1
+                return False
+            return True
+
+    def purge_expired(self, max_age: int = 0) -> int:
+        """主動刪除所有過期條目（max_age 或全域 TTL），回傳刪除數量。"""
+        import time as _time
+        now = _time.time()
+        with self._rw_lock:
+            expired = [k for k in list(self._cache) if self._is_expired(k, max_age, now)]
+            for k in expired:
+                self._remove(k)
+            self._expirations += len(expired)
+            return len(expired)
 
     def clear(self):
         """清除所有快取"""
         with self._rw_lock:
             self._cache.clear()
             self._load_times.clear()
+            self._sizes.clear()
+            self._total_bytes = 0
 
     def clear_key(self, key: str):
         """清除特定快取"""
         with self._rw_lock:
-            self._cache.pop(key, None)
-            self._load_times.pop(key, None)
+            self._remove(key)
 
     def get_stats(self) -> Dict:
         """取得快取統計資訊"""
@@ -244,6 +442,13 @@ class DataCache:
                 'cached_keys': list(self._cache.keys()),
                 'total_items': len(self._cache),
                 'load_times': self._load_times.copy(),
+                'total_bytes': self._total_bytes,
+                'total_mb': round(self._total_bytes / 1048576, 1),
+                'max_mb': round(self.max_bytes / 1048576, 1) if self.max_bytes > 0 else None,
+                'max_entries': self.max_entries or None,
+                'default_ttl': self.default_ttl or None,
+                'evictions': self._evictions,
+                'expirations': self._expirations,
             }
 
 
@@ -258,6 +463,9 @@ STRATEGY_DATA_REQUIREMENTS = {
 
 class DataLoader:
     """數據載入器 - 提供統一的數據存取介面"""
+
+    _shared_download_locks: Dict[str, Lock] = {}
+    _shared_download_locks_meta = Lock()
 
     def __init__(self, data_dir: Optional[Path] = None, use_global_cache: bool = True):
         self.data_dir = data_dir or DATA_DIR
@@ -275,8 +483,14 @@ class DataLoader:
         # 每個 data_key 一把下載鎖：避免多執行緒（cache_warmer 背景緒 vs 請求緒，或
         # market 端點 run_in_executor 卸載後的多請求緒）同時 cache-miss → 重複打 FinLab
         # 下載，浪費稀缺額度並可能誤觸額度熔斷。_download_locks_meta 保護鎖字典本身。
-        self._download_locks: Dict[str, Lock] = {}
-        self._download_locks_meta = Lock()
+        # 使用全域快取時鎖也要全域共用（各處會臨時 new DataLoader()），否則不同實例
+        # 會同時載入同一份大表、造成重複下載與記憶體峰值。
+        if use_global_cache:
+            self._download_locks = DataLoader._shared_download_locks
+            self._download_locks_meta = DataLoader._shared_download_locks_meta
+        else:
+            self._download_locks: Dict[str, Lock] = {}
+            self._download_locks_meta = Lock()
 
     def _finlab_get_with_retry(self, data, api_name: str):
         """對 finlab data.get() 做「短暫性錯誤」的指數退避重試。
@@ -569,6 +783,7 @@ class DataLoader:
             if use_cache:
                 disk_df = self._load_finlab_disk_cache(data_key)
                 if disk_df is not None:
+                    disk_df = shrink_frame(data_key, disk_df)
                     if self._use_global_cache:
                         self._global_cache.set(data_key, disk_df)
                     else:
@@ -586,6 +801,7 @@ class DataLoader:
                     logging.getLogger(__name__).warning(
                         "FinLab 額度超限，供應磁碟舊快取: %s", data_key
                     )
+                    stale = shrink_frame(data_key, stale)
                     if use_cache:
                         if self._use_global_cache:
                             self._global_cache.set(data_key, stale)
@@ -603,6 +819,9 @@ class DataLoader:
                 raise KeyError(f"未知的數據鍵: {data_key}. 可用的鍵: {list(DATA_FILES.keys())}")
             filename = DATA_FILES[data_key]
             df = self._load_pickle(filename)
+
+        # 依 DATA_WINDOW_YEARS / DATA_FLOAT32 瘦身（磁碟快取保留完整資料，改設定即可還原）
+        df = shrink_frame(data_key, df)
 
         # 存入快取
         if use_cache:
@@ -708,9 +927,14 @@ class DataLoader:
 
 # Streamlit 快取版本
 def _cache_decorator(func):
-    """條件式快取裝飾器"""
+    """條件式快取裝飾器
+
+    用 st.cache_resource（共用同一物件）而非 st.cache_data（每次命中回傳一份
+    反序列化複本、且與 DataCache 重複持有），避免全市場大表在記憶體中多份並存。
+    回傳的 DataFrame 為共用物件，呼叫端不可原地修改。
+    """
     if HAS_STREAMLIT:
-        return st.cache_data(ttl=3600)(func)
+        return st.cache_resource(ttl=3600, max_entries=64)(func)
     return func
 
 
@@ -730,7 +954,8 @@ def load_data(data_key: str) -> pd.DataFrame:
         數據 DataFrame
     """
     loader = DataLoader()
-    return loader.get(data_key, use_cache=False)
+    # 走全域 DataCache：與 API / 其他頁面共用同一份 DataFrame，不另存複本
+    return loader.get(data_key)
 
 
 @_cache_decorator
@@ -766,9 +991,11 @@ def get_active_stocks(days_threshold: int = 30, use_cache: bool = True) -> List[
     cache = DataCache()
     cache_key = f'_active_stocks_{days_threshold}'
 
-    # 檢查 DataCache 快取
+    # 檢查 DataCache 快取（has→get 之間可能被 LRU 淘汰／過期刪除，None 視為 miss）
     if use_cache and cache.has(cache_key, max_age=0):
-        return cache.get(cache_key)
+        cached = cache.get(cache_key)
+        if cached is not None:
+            return cached
 
     loader = DataLoader()
     close = loader.get('close')
@@ -910,9 +1137,10 @@ def reset_all_caches() -> None:
     except Exception:
         pass
 
-    # 清除 Streamlit @st.cache_data 快取
+    # 清除 Streamlit @st.cache_data / @st.cache_resource 快取
     try:
         import streamlit as st
         st.cache_data.clear()
+        st.cache_resource.clear()
     except Exception:
         pass  # 非 Streamlit 環境（如 API server）正常跳過

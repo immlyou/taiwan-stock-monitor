@@ -9,6 +9,20 @@ import numpy as np
 from fastapi.responses import JSONResponse
 
 
+def _np_float(obj: Any) -> Any:
+    """numpy 浮點 → Python float；float32/16 以其最短十進位字串轉換。
+
+    float(np.float32(23.45)) 會得到 23.450000762939453；str() 走 numpy 的最短 repr
+    （'23.45'），再轉 float 才能讓 DATA_FLOAT32 開啟時 API 輸出維持原本樣貌。
+    """
+    v = float(obj)
+    if math.isnan(v) or math.isinf(v):
+        return None
+    if isinstance(obj, (np.float32, np.float16)):
+        return float(str(obj))
+    return v
+
+
 def _sanitize(obj: Any) -> Any:
     """遞迴將 NaN / Infinity / numpy 型別轉為 JSON-safe 原生型別。
 
@@ -19,11 +33,13 @@ def _sanitize(obj: Any) -> Any:
     """
     # 先處理 numpy（在原生 float 檢查之前，因為 np.floating 也會通過 float() 檢查）
     if isinstance(obj, np.floating):
-        v = float(obj)
-        return None if (math.isnan(v) or math.isinf(v)) else v
+        return _np_float(obj)
     if isinstance(obj, np.integer):
         return int(obj)
     if isinstance(obj, np.ndarray):
+        if obj.dtype in (np.float32, np.float16):
+            # 逐元素保留 numpy scalar，讓 _np_float 以最短十進位表示轉換（避免 float32 雜訊）
+            return [_sanitize(x) for x in obj]
         return [_sanitize(x) for x in obj.tolist()]
     if isinstance(obj, float):
         return None if (math.isnan(obj) or math.isinf(obj)) else obj
@@ -50,8 +66,7 @@ class SafeJSONResponse(JSONResponse):
     @staticmethod
     def _default(obj: Any) -> Any:
         if isinstance(obj, (np.floating,)):
-            v = float(obj)
-            return None if (math.isnan(v) or math.isinf(v)) else v
+            return _np_float(obj)
         if isinstance(obj, (np.integer,)):
             return int(obj)
         if isinstance(obj, np.ndarray):

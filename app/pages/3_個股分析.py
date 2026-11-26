@@ -52,7 +52,7 @@ init_session_state()
 render_sidebar_mini(current_page='stock')
 
 # ==================== 資料載入 ====================
-@st.cache_data(ttl=CACHE_TTL['daily'], show_spinner="載入股票數據中...")
+@st.cache_resource(ttl=CACHE_TTL['daily'], show_spinner="載入股票數據中...", max_entries=1)
 def load_data():
     """載入基礎股票數據"""
     loader = get_loader()
@@ -71,7 +71,7 @@ def load_data():
         'stock_info': loader.get_stock_info(),
     }
 
-@st.cache_data(ttl=CACHE_TTL['daily'], show_spinner="載入 FinLab 數據...")
+@st.cache_resource(ttl=CACHE_TTL['daily'], show_spinner="載入 FinLab 數據...", max_entries=16)
 def load_finlab_data(data_key: str):
     """快取 FinLab 資料"""
     if FINLAB_AVAILABLE and finlab_data:
@@ -81,7 +81,7 @@ def load_finlab_data(data_key: str):
             return None
     return None
 
-@st.cache_data(ttl=CACHE_TTL['daily'])
+@st.cache_data(ttl=CACHE_TTL['daily'], max_entries=1)
 def load_news_cache():
     """載入新聞快取"""
     cache_file = Path(__file__).parent.parent.parent / 'data' / 'news_cache.json'
@@ -150,6 +150,7 @@ with col_action:
     if st.button('🔄 重整數據', use_container_width=True):
         reset_all_caches()
         st.cache_data.clear()
+        st.cache_resource.clear()
         st.rerun()
 
 # 全域行情列 + 命令列搜尋（個股頁傳入當前股票代號）

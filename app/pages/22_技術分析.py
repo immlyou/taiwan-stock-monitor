@@ -28,7 +28,7 @@ st.set_page_config(page_title='技術分析', page_icon='📉', layout='wide')
 render_sidebar_mini(current_page='technical')
 
 # ─── 資料載入 ─────────────────────────────────────────
-@st.cache_data(ttl=CACHE_TTL.get('daily', 86400))
+@st.cache_resource(ttl=CACHE_TTL.get('daily', 86400), max_entries=1)
 def load_price_data():
     loader = get_loader()
     close = loader.get('close')
