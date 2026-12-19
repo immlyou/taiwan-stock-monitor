@@ -96,6 +96,18 @@ env:
   # STOCK_TIMEOUT: "60"
 ```
 
+#### 後端位址與備援（`mcp_server.py`）
+
+| 變數 | 預設 | 說明 |
+|---|---|---|
+| `STOCK_API_URL` | `http://127.0.0.1:8000` | 主後端。**未設定時連本機 API**；要用雲端請明確設定（如上例） |
+| `STOCK_FALLBACK_URL` | 未設定（無備援） | 選用備援後端，例如本機優先、雲端備援：`STOCK_API_URL=http://127.0.0.1:8000`、`STOCK_FALLBACK_URL=https://…railway.app` |
+| `STOCK_API_KEY` | 空 | Bearer token，主／備援都會送；以明文 http 送往非本機位址時會在 stderr 警告 |
+
+備援規則：只有主後端**完全連不上**（connection refused、DNS 失敗、connect timeout）才改送備援。
+401/403/422/5xx 與讀取逾時一律原樣回報、不改送，避免掩蓋認證或參數錯誤，也避免 POST 被送兩次。
+由備援回應的 JSON 物件結果會多一個 `_api_base` 欄位，標明實際回應的後端。
+
 ### Claude Desktop 設定
 
 編輯 `~/Library/Application Support/Claude/claude_desktop_config.json`

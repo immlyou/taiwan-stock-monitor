@@ -35,7 +35,7 @@ python mcp_server.py --test
 
 Expected output:
 ```
-🧪 Testing MCP server against: https://taiwan-stock-api-production.up.railway.app
+🧪 Testing MCP server against: http://127.0.0.1:8000
    Auth: (no token)
    Timeout: 60.0s
 
@@ -50,7 +50,8 @@ Expected output:
 
 | Variable | Default | Description |
 |---|---|---|
-| `STOCK_API_URL` | `https://taiwan-stock-api-production.up.railway.app` | Backend base URL |
+| `STOCK_API_URL` | `http://127.0.0.1:8000` | Backend base URL (local API first; set explicitly to use the cloud API) |
+| `STOCK_FALLBACK_URL` | *(empty — no fallback)* | Optional second backend, used only when the primary is unreachable at connect level; HTTP errors (401/422/5xx) and read timeouts are never retried elsewhere. See `INTEGRATION.md` |
 | `STOCK_API_KEY` | *(empty)* | Bearer token if backend enables auth |
 | `STOCK_TIMEOUT` | `60` | HTTP timeout (seconds) |
 

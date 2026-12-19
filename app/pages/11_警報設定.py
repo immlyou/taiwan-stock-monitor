@@ -45,7 +45,7 @@ def save_alerts(alerts_data):
         json.dump(alerts_data, f, ensure_ascii=False, indent=2, default=str)
 
 # 載入數據
-@st.cache_data(ttl=CACHE_TTL['daily'], show_spinner='載入數據中...')
+@st.cache_resource(ttl=CACHE_TTL['daily'], show_spinner='載入數據中...', max_entries=1)
 def load_data():
     loader = get_loader()
     return {

@@ -43,7 +43,7 @@ render_global_ticker_bar()
 
 
 # ========== 資料載入 ==========
-@st.cache_data(ttl=CACHE_TTL['daily'])
+@st.cache_resource(ttl=CACHE_TTL['daily'], max_entries=1)
 def load_stock_info():
     loader = get_loader()
     return loader.get_stock_info()

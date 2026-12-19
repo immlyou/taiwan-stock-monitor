@@ -40,7 +40,7 @@ except ImportError:
     FINLAB_AVAILABLE = False
     finlab_data = None
 
-@st.cache_data(ttl=CACHE_TTL['daily'], show_spinner=False)
+@st.cache_resource(ttl=CACHE_TTL['daily'], show_spinner=False, max_entries=16)
 def load_finlab(data_key: str):
     """快取 FinLab 資料"""
     if FINLAB_AVAILABLE and finlab_data:
@@ -52,7 +52,7 @@ def load_finlab(data_key: str):
 
 
 # ========== 基礎資料載入 ==========
-@st.cache_data(ttl=CACHE_TTL['daily'])
+@st.cache_resource(ttl=CACHE_TTL['daily'], max_entries=1)
 def load_data():
     loader = get_loader()
     return {

@@ -83,6 +83,13 @@ DEFAULT_USER_ID=google_你的_Google_providerAccountId
 ENABLE_SCHEDULER=1            # 1/0；未設定時雲端預設開、本地預設關
 ALERT_CHECK_INTERVAL_MIN=5   # 盤中每幾分鐘檢查一次警報（預設 5）
 ALERT_NOTIFY_COOLDOWN_SEC=3600  # 同一警報通知冷卻秒數，避免重複轟炸（預設 3600）
+
+# 記憶體（詳見 docs/MEMORY_OPTIMIZATION.md；未設定時維持全歷史 float64）
+DATA_CACHE_MAX_MB=3072        # DataCache LRU 上限（MB）；0 = 不限
+DATA_CACHE_MAX_ENTRIES=256
+DATA_WINDOW_YEARS=0           # 只載最近 N 年；API 建議 3
+DATA_FLOAT32=0                # 1 = 比率類資料集改 float32（價格永遠 float64）
+SKIP_HEAVY_PRELOAD=0          # 1 = 啟動跳過 XGBoost/評分/晨報/雷達重型預熱
 ```
 
 報價統一採 `Fugle → TWSE MIS → FinLab 最新收盤`。Fugle / TWSE 只在後端呼叫，

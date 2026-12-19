@@ -58,7 +58,7 @@ def save_journal(journal_data):
         json.dump(journal_data, f, ensure_ascii=False, indent=2, default=str)
 
 # 載入數據
-@st.cache_data(ttl=CACHE_TTL['daily'])
+@st.cache_resource(ttl=CACHE_TTL['daily'], max_entries=1)
 def load_stock_info():
     loader = get_loader()
     return loader.get_stock_info()

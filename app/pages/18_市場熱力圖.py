@@ -34,7 +34,7 @@ st.set_page_config(
 render_sidebar_mini(current_page='heatmap')
 
 
-@st.cache_data(ttl=CACHE_TTL['intraday'])
+@st.cache_data(ttl=CACHE_TTL['intraday'], max_entries=4)
 def load_market_data(top_n=200):
     """載入市場資料"""
     loader = get_loader()

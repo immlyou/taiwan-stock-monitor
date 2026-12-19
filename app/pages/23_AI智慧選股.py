@@ -31,7 +31,7 @@ render_page_header('AI 智慧選股', icon='🤖')
 st.markdown(create_page_title('AI 智慧選股', subtitle='多因子評分 + 市場摘要', icon='🤖'), unsafe_allow_html=True)
 
 # ─── 資料載入 ─────────────────────────────────────────
-@st.cache_data(ttl=CACHE_TTL.get('daily', 86400))
+@st.cache_resource(ttl=CACHE_TTL.get('daily', 86400), max_entries=1)
 def load_ai_data():
     loader = get_loader()
     close = loader.get('close')
@@ -96,7 +96,7 @@ with st.expander('⚙️ 因子權重設定', expanded=False):
 top_n = st.slider('推薦檔數', 5, 50, 20, 5, key='ai_top_n')
 
 
-@st.cache_data(ttl=CACHE_TTL.get('daily', 86400))
+@st.cache_data(ttl=CACHE_TTL.get('daily', 86400), max_entries=16)
 def compute_scores(_close, _volume, _pe, _pb, _dividend, _revenue, _mv, stocks, w_m, w_v, w_q, w_s):
     """向量化多因子評分計算（不逐檔 loop，速度快 50x）"""
     # 篩選有效欄位

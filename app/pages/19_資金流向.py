@@ -52,7 +52,7 @@ st.markdown(
 )
 
 
-@st.cache_data(ttl=CACHE_TTL['intraday'])
+@st.cache_resource(ttl=CACHE_TTL['intraday'], max_entries=1)
 def load_institutional_data():
     """載入法人買賣超資料"""
     loader = get_loader()
@@ -218,6 +218,7 @@ col1, col2 = st.columns([3, 1])
 with col2:
     if st.button('🔄 重新整理', use_container_width=True):
         st.cache_data.clear()
+        st.cache_resource.clear()
         st.rerun()
 
 # 載入資料

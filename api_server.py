@@ -22,6 +22,12 @@ import asyncio
 import logging
 import os
 from contextlib import asynccontextmanager
+from pathlib import Path
+try:
+    from dotenv import load_dotenv
+    load_dotenv(Path(__file__).resolve().parent / ".env")
+except Exception:
+    pass
 
 import uvicorn
 from fastapi import FastAPI
@@ -113,6 +119,16 @@ async def _lifespan(app: FastAPI):
 
     def _load():
         cache = DataCache()
+        try:  # 純記錄用途，失敗不可中斷預熱
+            from core.data_loader import DATA_WINDOW_YEARS, DATA_FLOAT32
+            max_bytes = getattr(cache, "max_bytes", 0)
+            _log.info(
+                "記憶體設定 — DataCache 上限 %s MB / %s 條目，DATA_WINDOW_YEARS=%s，DATA_FLOAT32=%s",
+                round(max_bytes / 1048576) if max_bytes > 0 else "不限",
+                getattr(cache, "max_entries", 0) or "不限", DATA_WINDOW_YEARS or "全部", DATA_FLOAT32,
+            )
+        except Exception:  # noqa: BLE001
+            pass
         skipped = loaded = failed = 0
         for key in preload_keys:
             if cache.has(key, max_age=FINLAB_CACHE_TTL if FINLAB_CACHE_TTL > 0 else 0):
@@ -129,6 +145,23 @@ async def _lifespan(app: FastAPI):
             loaded, skipped, failed,
         )
 
+        def _warm_hidden_gems() -> None:
+            # 預熱遺珠掃描器（~2s），讓 /scanner/hidden-gems 首次請求即命中快取
+            # 必須走端點本身寫入 cached_response，只呼叫 scanner.scan() 暖不到端點快取。
+            try:
+                from api.routers.scanner import warm_hidden_gems
+                warm_hidden_gems()
+                _log.info("遺珠掃描器預熱完成（端點快取已寫入）")
+            except Exception as e:
+                _log.warning("遺珠掃描器預熱失敗: %s", e)
+
+        # SKIP_HEAVY_PRELOAD=1：只預熱資料集與遺珠掃描，跳過 XGBoost / 評分表 / 20 日評分歷史 /
+        # 晨報 / 雷達等重型預熱，降低啟動時的記憶體峰值與 CPU；這些端點改為首次請求時才計算。
+        if os.getenv("SKIP_HEAVY_PRELOAD", "").strip().lower() in ("1", "true", "yes", "on"):
+            _warm_hidden_gems()
+            _log.info("SKIP_HEAVY_PRELOAD 已啟用，跳過重型預熱 (XGBoost/評分表/20日評分歷史/晨報/雷達)")
+            return
+
         # 資料集就緒後優先預熱 XGBoost canonical top-50，避免再被其他重型預熱工作延後。
         try:
             from api.routers.strategy import warm_xgboost
@@ -136,6 +169,8 @@ async def _lifespan(app: FastAPI):
             _log.info("XGBoost 選股預熱完成")
         except Exception as e:
             _log.warning("XGBoost 選股預熱失敗: %s", e)
+
+        _warm_hidden_gems()
 
         # 預熱全市場評分表（memoized）：讓 smart-preview / advisor / radar 第一次
         # 請求就命中快取，避免冷啟動重算 ~2300 檔評分（原本 ~23s）而超過前端 timeout。

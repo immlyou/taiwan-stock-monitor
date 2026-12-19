@@ -43,7 +43,7 @@ st.markdown(
 )
 
 # ==================== 資料載入 ====================
-@st.cache_data(ttl=CACHE_TTL['daily'])
+@st.cache_resource(ttl=CACHE_TTL['daily'], max_entries=1)
 def load_data():
     loader = get_loader()
     return {

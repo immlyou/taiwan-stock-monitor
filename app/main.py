@@ -59,7 +59,7 @@ inject_professional_theme()
 render_sidebar(current_page='dashboard')
 
 
-@st.cache_data(ttl=CACHE_TTL['intraday'])
+@st.cache_resource(ttl=CACHE_TTL['intraday'], max_entries=1)
 def load_market_overview():
     """載入市場總覽資料"""
     loader = get_loader()
@@ -294,6 +294,7 @@ with header_col3:
     st.markdown('<div style="padding-top:8px">', unsafe_allow_html=True)
     if st.button('🔄 重新整理', use_container_width=True):
         st.cache_data.clear()
+        st.cache_resource.clear()
         reset_all_caches()
         st.rerun()
     st.markdown('</div>', unsafe_allow_html=True)
