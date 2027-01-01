@@ -31,6 +31,22 @@ logger = logging.getLogger(__name__)
 _scheduler: Optional[Any] = None
 
 
+def _with_memory_reclaim(job):
+    """排程任務結束後回收冷快取與 heap，避免 RSS 只升不降。"""
+    def wrapper():
+        try:
+            return job()
+        finally:
+            try:
+                from core.memory_guard import reclaim_after_job
+                reclaim_after_job(getattr(job, "__name__", "job"))
+            except Exception:
+                logger.exception("排程記憶體回收失敗")
+    wrapper.__name__ = getattr(job, "__name__", "job")
+    wrapper.__doc__ = getattr(job, "__doc__", None)
+    return wrapper
+
+
 def scheduler_enabled() -> bool:
     """是否啟用排程器。
 
@@ -185,7 +201,7 @@ def start_scheduler() -> Optional[Any]:
     # 平日 09:00–13:xx 每 interval 分鐘檢查一次。
     # hour=9-13 會跑到 13:55（收盤 13:30 後多幾輪），收盤後價格已定、無害。
     sched.add_job(
-        _alert_check_job,
+        _with_memory_reclaim(_alert_check_job),
         CronTrigger(
             day_of_week="mon-fri",
             hour="9-13",
@@ -202,7 +218,7 @@ def start_scheduler() -> Optional[Any]:
 
     # 每日盤後（平日 14:00 台北）驗證到期預測 —— 為 XGBoost 選股累積真實命中率。
     sched.add_job(
-        _verify_predictions_job,
+        _with_memory_reclaim(_verify_predictions_job),
         CronTrigger(day_of_week="mon-fri", hour=14, minute=0, timezone=TAIPEI_TZ),
         id="verify_predictions",
         name="預測驗證",
@@ -214,7 +230,7 @@ def start_scheduler() -> Optional[Any]:
 
     # 每週一 09:30（台北）記錄當前 XGBoost top-20 選股，20 日後由上面的驗證流程比對。
     sched.add_job(
-        _record_xgboost_picks_job,
+        _with_memory_reclaim(_record_xgboost_picks_job),
         CronTrigger(day_of_week="mon", hour=9, minute=30, timezone=TAIPEI_TZ),
         id="record_xgboost_picks",
         name="記錄XGBoost選股",
@@ -226,7 +242,7 @@ def start_scheduler() -> Optional[Any]:
 
     # 每 15 分鐘 re-warm 每日晨報快取（TTL 1800s），讓使用者永遠命中熱快取。
     sched.add_job(
-        _warm_morning_report_job,
+        _with_memory_reclaim(_warm_morning_report_job),
         CronTrigger(minute="*/15", timezone=TAIPEI_TZ),
         id="warm_morning_report",
         name="晨報快取預熱",
@@ -238,7 +254,7 @@ def start_scheduler() -> Optional[Any]:
 
     # 每 20 分鐘 re-warm 操盤雷達重端點（backtest TTL 3600s、notifications 1800s）。
     sched.add_job(
-        _warm_radar_job,
+        _with_memory_reclaim(_warm_radar_job),
         CronTrigger(minute="*/20", timezone=TAIPEI_TZ),
         id="warm_radar",
         name="操盤雷達快取預熱",
@@ -250,7 +266,7 @@ def start_scheduler() -> Optional[Any]:
 
     # 每 45 分鐘強制更新 XGBoost（TTL 3600s），保留 15 分鐘安全餘裕。
     sched.add_job(
-        _warm_xgboost_job,
+        _with_memory_reclaim(_warm_xgboost_job),
         IntervalTrigger(minutes=45, timezone=TAIPEI_TZ),
         id="warm_xgboost",
         name="XGBoost快取預熱",

@@ -133,7 +133,20 @@ async def health() -> Dict[str, Any]:
         "quota_exceeded": _finlab_quota_exceeded,
         "cache_ttl_seconds": FINLAB_CACHE_TTL,
         "cached_datasets": cache_stats.get("total_items", 0),
+        "cache_mb": cache_stats.get("total_mb"),
     }
+
+    try:
+        from core.memory_guard import memory_snapshot
+        memory_info = memory_snapshot()
+    except Exception:  # noqa: BLE001
+        memory_info = {}
+
+    try:
+        from core.news_scanner import news_fetch_status
+        news_info = news_fetch_status()
+    except Exception:  # noqa: BLE001
+        news_info = {}
 
     # 排程器狀態（純記憶體查詢，不觸發任何下載）。
     try:
@@ -154,6 +167,8 @@ async def health() -> Dict[str, Any]:
             "fallback_sources": ["yfinance", "twse", "finmind"],
             "finlab": finlab_info,
             "scheduler": scheduler_info,
+            "memory": memory_info,
+            "news_fetch": news_info,
             "timestamp": datetime.now().isoformat(),
         }
 
@@ -169,6 +184,8 @@ async def health() -> Dict[str, Any]:
             "total_stocks": len(close.columns),
             "finlab": finlab_info,
             "scheduler": scheduler_info,
+            "memory": memory_info,
+            "news_fetch": news_info,
             "timestamp": datetime.now().isoformat(),
         }
 
@@ -179,6 +196,8 @@ async def health() -> Dict[str, Any]:
         "data_status": "warming_up",
         "finlab": finlab_info,
         "scheduler": scheduler_info,
+        "memory": memory_info,
+        "news_fetch": news_info,
         "timestamp": datetime.now().isoformat(),
     }
 

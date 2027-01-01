@@ -7,8 +7,9 @@
 """
 import os
 import pickle
+from collections import OrderedDict
 from pathlib import Path
-from typing import Dict, Optional, List
+from typing import Dict, Optional, List, Sequence
 import pandas as pd
 from threading import Lock, RLock
 
@@ -89,6 +90,42 @@ def _is_quota_error(e: Exception) -> bool:
 # FinLab 快取 TTL（秒）：從環境變數讀取，預設 24 小時
 # 設為 0 表示不使用記憶體快取（每次都重新下載）
 FINLAB_CACHE_TTL: int = int(os.getenv("FINLAB_CACHE_TTL", "86400"))
+
+
+def _env_float(name: str, default: float) -> float:
+    raw = os.getenv(name, "").strip()
+    if not raw:
+        return default
+    try:
+        return float(raw)
+    except ValueError:
+        return default
+
+
+# 全域資料快取上限。0 表示不限制。預設足以放下目前作業需要的熱資料，
+# 但會淘汰最久未用的冷資料，避免長時間執行後快取無上限成長。
+DATA_CACHE_MAX_MB: float = _env_float("DATA_CACHE_MAX_MB", 2048)
+DATA_CACHE_MAX_ENTRIES: int = int(_env_float("DATA_CACHE_MAX_ENTRIES", 64))
+_PINNED_CACHE_KEYS = frozenset({"close"})
+
+
+def estimate_cache_nbytes(value) -> int:
+    """估算快取值佔用的 bytes。DataFrame 以陣列 bytes 計，避免 deep 掃描拖慢寫入。"""
+    import sys
+
+    try:
+        if isinstance(value, pd.DataFrame):
+            return int(value.memory_usage(index=True, deep=False).sum())
+        if isinstance(value, pd.Series):
+            return int(value.memory_usage(index=True, deep=False))
+        nbytes = getattr(value, "nbytes", None)
+        if isinstance(nbytes, int):
+            return int(nbytes)
+        if isinstance(value, (list, tuple, set, frozenset, dict)):
+            return sys.getsizeof(value) + 64 * len(value)
+        return sys.getsizeof(value)
+    except Exception:  # noqa: BLE001 — 估算失敗不可阻斷快取
+        return 0
 
 # FinLab data.get() 短暫性錯誤重試設定。
 # 只針對「網路抖動／逾時／5xx」這類可恢復錯誤做少量、短退避的重試，
@@ -177,9 +214,11 @@ def init_finlab():
 
 class DataCache:
     """
-    全域數據快取 - 單例模式
+    全域數據快取 - 單例模式（LRU + 容量上限）
 
-    確保整個應用程式共享同一份快取，避免重複載入
+    確保整個應用程式共享同一份快取，避免重複載入。
+    超過 DATA_CACHE_MAX_MB / DATA_CACHE_MAX_ENTRIES 時淘汰最久未使用的項目。
+    `close` 預設保留，供 /health 與 /ready 只讀記憶體、不觸發下載。
     """
     _instance = None
     _lock = Lock()
@@ -188,23 +227,84 @@ class DataCache:
         if cls._instance is None:
             with cls._lock:
                 if cls._instance is None:
-                    cls._instance = super().__new__(cls)
-                    cls._instance._cache = {}
-                    cls._instance._load_times = {}  # 記錄載入時間
-                    cls._instance._rw_lock = RLock()  # 讀寫操作專用鎖（可重入）
+                    inst = super().__new__(cls)
+                    inst._cache = OrderedDict()
+                    inst._load_times = {}  # 記錄載入時間
+                    inst._sizes = {}
+                    inst._total_bytes = 0
+                    inst._rw_lock = RLock()  # 讀寫操作專用鎖（可重入）
+                    inst.max_bytes = int(DATA_CACHE_MAX_MB * 1024 * 1024) if DATA_CACHE_MAX_MB > 0 else 0
+                    inst.max_entries = DATA_CACHE_MAX_ENTRIES if DATA_CACHE_MAX_ENTRIES > 0 else 0
+                    inst._evictions = 0
+                    cls._instance = inst
         return cls._instance
+
+    def _drop_unlocked(self, key: str) -> None:
+        if key in self._cache:
+            del self._cache[key]
+        self._load_times.pop(key, None)
+        self._total_bytes -= self._sizes.pop(key, 0)
+        if self._total_bytes < 0:
+            self._total_bytes = 0
+
+    def _evict_unlocked(
+        self,
+        *,
+        max_bytes: Optional[int] = None,
+        max_entries: Optional[int] = None,
+        pinned: Optional[Sequence[str]] = None,
+        protect: Optional[str] = None,
+    ) -> int:
+        limit_bytes = self.max_bytes if max_bytes is None else max_bytes
+        limit_entries = self.max_entries if max_entries is None else max_entries
+        pinned_keys = set(_PINNED_CACHE_KEYS if pinned is None else pinned)
+        if protect:
+            pinned_keys.add(protect)
+        evicted = 0
+        # 先淘汰未釘選項目；若仍超標，才允許淘汰釘選項目（close 除外，除非只剩它）。
+        for allow_pinned in (False, True):
+            while self._cache:
+                over_entries = limit_entries > 0 and len(self._cache) > limit_entries
+                over_bytes = limit_bytes > 0 and self._total_bytes > limit_bytes
+                if not (over_entries or over_bytes):
+                    return evicted
+                victim = None
+                for key in self._cache:
+                    if key == protect:
+                        continue
+                    if not allow_pinned and key in pinned_keys:
+                        continue
+                    if allow_pinned and key == "close" and len(self._cache) > 1:
+                        continue
+                    victim = key
+                    break
+                if victim is None:
+                    return evicted
+                self._drop_unlocked(victim)
+                evicted += 1
+                self._evictions += 1
+        return evicted
 
     def get(self, key: str) -> Optional[pd.DataFrame]:
         """取得快取數據"""
         with self._rw_lock:
+            if key not in self._cache:
+                return None
+            self._cache.move_to_end(key)
             return self._cache.get(key)
 
     def set(self, key: str, value: pd.DataFrame):
         """設定快取數據"""
         import time
         with self._rw_lock:
+            if key in self._cache:
+                self._drop_unlocked(key)
             self._cache[key] = value
             self._load_times[key] = time.time()
+            size = estimate_cache_nbytes(value)
+            self._sizes[key] = size
+            self._total_bytes += size
+            self._evict_unlocked(protect=key)
 
     def has(self, key: str, max_age: int = 3600) -> bool:
         """檢查是否有快取且未過期
@@ -215,6 +315,9 @@ class DataCache:
             快取鍵名
         max_age : int
             最大存活秒數，預設 3600（1 小時）。設為 0 表示不檢查過期。
+
+        過期時仍保留資料，讓 /health 這類只讀 get() 的路徑看得到最後一筆
+        close；下一次 loader.get() 會因 has() 為 False 而重載並覆蓋。
         """
         import time as _time
         with self._rw_lock:
@@ -230,12 +333,23 @@ class DataCache:
         with self._rw_lock:
             self._cache.clear()
             self._load_times.clear()
+            self._sizes.clear()
+            self._total_bytes = 0
 
     def clear_key(self, key: str):
         """清除特定快取"""
         with self._rw_lock:
-            self._cache.pop(key, None)
-            self._load_times.pop(key, None)
+            self._drop_unlocked(key)
+
+    def evict_to_budget(
+        self,
+        max_mb: float,
+        pinned: Sequence[str] = ("close",),
+    ) -> int:
+        """把快取收到指定 MB 預算內，回傳淘汰筆數。"""
+        max_bytes = int(max_mb * 1024 * 1024) if max_mb and max_mb > 0 else 0
+        with self._rw_lock:
+            return self._evict_unlocked(max_bytes=max_bytes, pinned=pinned)
 
     def get_stats(self) -> Dict:
         """取得快取統計資訊"""
@@ -244,6 +358,10 @@ class DataCache:
                 'cached_keys': list(self._cache.keys()),
                 'total_items': len(self._cache),
                 'load_times': self._load_times.copy(),
+                'total_mb': round(self._total_bytes / (1024 * 1024), 2),
+                'max_mb': DATA_CACHE_MAX_MB,
+                'max_entries': DATA_CACHE_MAX_ENTRIES,
+                'evictions': self._evictions,
             }
 
 
