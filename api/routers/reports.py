@@ -57,7 +57,6 @@ async def morning_report():
     market_outlook = ""
 
     try:
-        from core.news_scanner import NewsScanner
         cache_path = DATA_DIR / "news_cache.json"
         CACHE_TTL_SECONDS = 600
 
@@ -76,9 +75,11 @@ async def morning_report():
 
         if not cache_valid:
             try:
-                scanner = NewsScanner()
+                from core.news_scanner import refresh_news_if_needed
                 await asyncio.wait_for(
-                    asyncio.get_event_loop().run_in_executor(None, scanner.fetch_all_feeds),
+                    asyncio.get_event_loop().run_in_executor(
+                        None, refresh_news_if_needed, CACHE_TTL_SECONDS
+                    ),
                     timeout=25.0,
                 )
             except (asyncio.TimeoutError, Exception) as e:

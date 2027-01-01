@@ -82,11 +82,24 @@ class CacheBackend(Protocol):
 
 
 class InMemoryCache:
-    """程序內 dict 實作（原 _api_cache 的等效實作）"""
+    """程序內 dict 實作（原 _api_cache 的等效實作）
+
+    過期鍵只在被讀到時刪除會讓「寫入後再也沒人讀」的鍵永遠留在記憶體。
+    因此 set() 會先清掉已過期項目，並以 MAX_ENTRIES 限制鍵數。
+    """
+
+    MAX_ENTRIES = 512
 
     def __init__(self) -> None:
         self._data: dict[str, Any] = {}
         self._expiry: dict[str, float] = {}
+
+    def _purge_expired(self, now: Optional[float] = None) -> None:
+        ts = time.time() if now is None else now
+        expired = [key for key, exp in self._expiry.items() if ts >= exp]
+        for key in expired:
+            self._data.pop(key, None)
+            self._expiry.pop(key, None)
 
     def get(self, key: str) -> Optional[Any]:
         if key not in self._data:
@@ -98,8 +111,16 @@ class InMemoryCache:
         return self._data[key]
 
     def set(self, key: str, value: Any, ttl_seconds: int) -> None:
+        self._purge_expired()
         self._data[key] = value
         self._expiry[key] = time.time() + max(ttl_seconds, 1)
+        overflow = len(self._data) - self.MAX_ENTRIES
+        if overflow > 0:
+            # 先丟最快過期的鍵，避免無界成長。
+            victims = sorted(self._expiry, key=self._expiry.get)[:overflow]
+            for victim in victims:
+                self._data.pop(victim, None)
+                self._expiry.pop(victim, None)
 
     def clear(self) -> None:
         self._data.clear()

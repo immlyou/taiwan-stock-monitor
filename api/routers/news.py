@@ -45,14 +45,14 @@ async def news_latest(
             except Exception:
                 cache_valid = False
 
-        # 快取無效則即時掃描
+        # 快取無效則即時掃描。refresh_news_if_needed 內含單飛與失敗退避，
+        # 逾時只停止等待，不另開一輪重疊掃描。
         if not cache_valid:
             try:
-                from core.news_scanner import NewsScanner
-                scanner = NewsScanner()
+                from core.news_scanner import refresh_news_if_needed
                 await asyncio.wait_for(
                     asyncio.get_event_loop().run_in_executor(
-                        None, scanner.fetch_all_feeds
+                        None, refresh_news_if_needed, CACHE_TTL_SECONDS
                     ),
                     timeout=30.0,
                 )

@@ -11,10 +11,12 @@
 import re
 import json
 import hashlib
+import threading
+import time
 import feedparser
 import requests
 from datetime import datetime, timedelta
-from typing import Dict, List, Tuple, Set
+from typing import Dict, List, Optional, Tuple, Set
 from dataclasses import dataclass, field
 from pathlib import Path
 from collections import defaultdict
@@ -23,6 +25,100 @@ from collections import defaultdict
 from core.logging_config import get_logger
 
 logger = get_logger(__name__)
+
+# 新聞抓取的行程內狀態：失敗來源退避、共用 Session、單飛掃描。
+_FEED_STATE: Dict[str, Dict[str, object]] = {}
+_FEED_STATE_LOCK = threading.Lock()
+_SCAN_LOCK = threading.Lock()
+_HTTP_SESSION: Optional[requests.Session] = None
+_HTTP_SESSION_LOCK = threading.Lock()
+
+# 4xx（來源拒絕或網址失效）拉長退避，避免每輪排程都重打。
+_CLIENT_ERROR_BASE_SEC = 15 * 60
+_CLIENT_ERROR_MAX_SEC = 6 * 60 * 60
+_TRANSIENT_BASE_SEC = 60
+_TRANSIENT_MAX_SEC = 60 * 60
+_LOG_COOLDOWN_SEC = 30 * 60
+
+
+def _http_session() -> requests.Session:
+    global _HTTP_SESSION
+    with _HTTP_SESSION_LOCK:
+        if _HTTP_SESSION is None:
+            session = requests.Session()
+            session.headers.update({
+                "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36",
+                "Accept": "application/rss+xml, application/xml, application/json, text/xml, */*",
+            })
+            _HTTP_SESSION = session
+        return _HTTP_SESSION
+
+
+def _backoff_seconds(fail_count: int, client_error: bool) -> float:
+    fail_count = max(1, fail_count)
+    if client_error:
+        return float(min(_CLIENT_ERROR_MAX_SEC, _CLIENT_ERROR_BASE_SEC * (2 ** (fail_count - 1))))
+    return float(min(_TRANSIENT_MAX_SEC, _TRANSIENT_BASE_SEC * (2 ** (fail_count - 1))))
+
+
+def _feed_blocked(feed_key: str, now: Optional[float] = None) -> bool:
+    ts = time.time() if now is None else now
+    with _FEED_STATE_LOCK:
+        state = _FEED_STATE.get(feed_key) or {}
+        retry_at = float(state.get("next_retry_at") or 0)
+        return retry_at > ts
+
+
+def _record_feed_success(feed_key: str) -> None:
+    with _FEED_STATE_LOCK:
+        _FEED_STATE.pop(feed_key, None)
+
+
+def _record_feed_failure(feed_key: str, source: str, error: str, client_error: bool) -> None:
+    now = time.time()
+    with _FEED_STATE_LOCK:
+        state = dict(_FEED_STATE.get(feed_key) or {})
+        fail_count = int(state.get("fail_count") or 0) + 1
+        delay = _backoff_seconds(fail_count, client_error)
+        last_log = float(state.get("last_log_at") or 0)
+        should_log = (now - last_log) >= _LOG_COOLDOWN_SEC or fail_count == 1
+        state.update({
+            "fail_count": fail_count,
+            "next_retry_at": now + delay,
+            "last_error": error,
+            "last_log_at": now if should_log else last_log,
+            "source": source,
+            "client_error": client_error,
+        })
+        _FEED_STATE[feed_key] = state
+    if should_log:
+        logger.warning(
+            "抓取新聞來源失敗 (%s): %s；%.0f 秒後再試（第 %d 次）",
+            source, error, delay, fail_count,
+        )
+
+
+def news_fetch_status() -> Dict[str, object]:
+    """回傳目前新聞來源失敗與退避狀態，供健康檢查或測試讀取。"""
+    now = time.time()
+    with _FEED_STATE_LOCK:
+        feeds = []
+        for key, state in _FEED_STATE.items():
+            retry_at = float(state.get("next_retry_at") or 0)
+            feeds.append({
+                "feed": key,
+                "source": state.get("source"),
+                "fail_count": state.get("fail_count"),
+                "last_error": state.get("last_error"),
+                "retry_in_sec": max(0, int(retry_at - now)),
+            })
+        return {"failing_feeds": feeds, "failing_count": len(feeds)}
+
+
+def reset_news_fetch_state() -> None:
+    """測試用：清掉退避狀態。"""
+    with _FEED_STATE_LOCK:
+        _FEED_STATE.clear()
 
 
 @dataclass
@@ -430,15 +526,14 @@ class NewsScanner:
         source = feed_config['name']
         is_json = feed_config.get('is_json', False)
 
+        if _feed_blocked(feed_key):
+            logger.debug('新聞來源退避中，略過: %s', source)
+            return []
+
+        response = None
         try:
             logger.info(f'抓取新聞來源: {source}')
-            response = requests.get(
-                url,
-                headers={
-                    'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36'
-                },
-                timeout=15
-            )
+            response = _http_session().get(url, timeout=15)
             response.raise_for_status()
 
             news_items = []
@@ -474,12 +569,18 @@ class NewsScanner:
                     self._analyze_news(news_item)
                     news_items.append(news_item)
 
+            _record_feed_success(feed_key)
             logger.info(f'{source}: 取得 {len(news_items)} 則新聞')
             return news_items
 
         except Exception as e:
-            logger.error(f'抓取新聞來源失敗 ({source}): {e}')
+            status = getattr(getattr(e, "response", None), "status_code", None)
+            client_error = isinstance(status, int) and 400 <= status < 500
+            _record_feed_failure(feed_key, source, str(e), client_error)
             return []
+        finally:
+            if response is not None:
+                response.close()
 
     def _parse_json_feed(self, data: dict, source: str) -> List[NewsItem]:
         """解析 JSON API 回應 (鉅亨網格式)"""
@@ -513,33 +614,65 @@ class NewsScanner:
         return news_items
 
     def fetch_all_feeds(self, feed_keys: List[str] = None) -> List[NewsItem]:
-        """抓取所有 RSS Feed"""
+        """抓取所有 RSS Feed。同一時間只允許一輪掃描，避免逾時後背景重疊重抓。"""
         if feed_keys is None:
             feed_keys = list(RSS_FEEDS.keys())
 
-        all_news = []
-        seen_hashes = set()
+        acquired = _SCAN_LOCK.acquire(blocking=False)
+        if not acquired:
+            logger.info("新聞掃描已在進行，略過重疊請求")
+            return self.load_cache()
 
-        for feed_key in feed_keys:
-            news_items = self.fetch_feed(feed_key)
+        try:
+            all_news = []
+            seen_hashes = set()
+            failed = 0
+            skipped = 0
 
-            # 去重 (基於內容雜湊)
-            for item in news_items:
-                if item.content_hash not in seen_hashes:
-                    seen_hashes.add(item.content_hash)
-                    all_news.append(item)
+            for feed_key in feed_keys:
+                if _feed_blocked(feed_key):
+                    skipped += 1
+                    continue
+                before = news_fetch_status()["failing_count"]
+                news_items = self.fetch_feed(feed_key)
+                after = news_fetch_status()["failing_count"]
+                if after > before or (not news_items and _feed_blocked(feed_key)):
+                    failed += 1
 
-        # 按時間排序
-        all_news.sort(key=lambda x: x.published, reverse=True)
-        self.news_cache = all_news
+                # 去重 (基於內容雜湊)
+                for item in news_items:
+                    if item.content_hash not in seen_hashes:
+                        seen_hashes.add(item.content_hash)
+                        all_news.append(item)
 
-        # 建立事件群集 (用於熱門股票計算)
-        self._build_event_clusters()
+            # 全部失敗時保留舊快取，避免把可用新聞覆寫成空清單。
+            if not all_news:
+                cached = self.load_cache()
+                if cached:
+                    logger.warning(
+                        "新聞掃描沒有取得新資料（失敗 %d、退避略過 %d），沿用既有快取 %d 則",
+                        failed, skipped, len(cached),
+                    )
+                    return cached
 
-        # 儲存快取
-        self._save_cache()
+            # 按時間排序
+            all_news.sort(key=lambda x: x.published, reverse=True)
+            self.news_cache = all_news
 
-        return all_news
+            # 建立事件群集 (用於熱門股票計算)
+            self._build_event_clusters()
+
+            # 儲存快取
+            self._save_cache()
+            if failed or skipped:
+                logger.warning(
+                    "新聞掃描完成：%d 則，失敗來源 %d，退避略過 %d",
+                    len(all_news), failed, skipped,
+                )
+
+            return all_news
+        finally:
+            _SCAN_LOCK.release()
 
     def _build_event_clusters(self):
         """
@@ -562,7 +695,8 @@ class NewsScanner:
         try:
             cache_data = {
                 'updated_at': datetime.now().isoformat(),
-                'news': [n.to_dict() for n in self.news_cache]
+                'news': [n.to_dict() for n in self.news_cache],
+                'fetch_status': news_fetch_status(),
             }
             with open(self.cache_file, 'w', encoding='utf-8') as f:
                 json.dump(cache_data, f, ensure_ascii=False, indent=2)
@@ -940,3 +1074,21 @@ class NewsScanner:
 def get_news_scanner(stock_info_df=None) -> NewsScanner:
     """取得新聞掃描器實例"""
     return NewsScanner(stock_info_df)
+
+
+def refresh_news_if_needed(ttl_seconds: int = 600) -> List[NewsItem]:
+    """快取仍新就直接回傳；否則掃描。失敗來源會依退避略過，不會每輪重打。"""
+    scanner = NewsScanner()
+    cache_path = scanner.cache_file
+    if cache_path.exists():
+        try:
+            with open(cache_path, "r", encoding="utf-8") as f:
+                cache = json.load(f)
+            updated_at_str = cache.get("updated_at") if isinstance(cache, dict) else None
+            if updated_at_str:
+                updated_at = datetime.fromisoformat(updated_at_str)
+                if (datetime.now() - updated_at).total_seconds() < ttl_seconds:
+                    return scanner.load_cache()
+        except Exception:
+            pass
+    return scanner.fetch_all_feeds()

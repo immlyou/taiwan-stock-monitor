@@ -62,6 +62,14 @@ class TestInMemoryCache:
         assert c.get("a") is None
         assert c.get("b") is None
 
+    def test_set_purges_expired_unrelated_keys(self):
+        c = InMemoryCache()
+        c.set("stale", "old", ttl_seconds=1)
+        c._expiry["stale"] = time.time() - 5
+        c.set("fresh", "new", ttl_seconds=30)
+        assert "stale" not in c._data
+        assert c.get("fresh") == "new"
+
     def test_name(self):
         assert InMemoryCache().name() == "memory"
 
